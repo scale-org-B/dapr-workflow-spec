@@ -1,0 +1,121 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "63f261de9f1ee7397b1e4af7c5cd614f28c01e6f",
+  "separate-pull-requests": true,
+  "include-component-in-tag": true,
+  "tag-separator": "-",
+  "pull-request-title-pattern": "chore(release): ${component} ${version}",
+  "packages": {
+    "dws-admin": {
+      "release-type": "node",
+      "component": "dws-admin",
+      "changelog-path": "CHANGELOG.md",
+      "skip-github-release": true
+    },
+    "dws-console": {
+      "release-type": "node",
+      "component": "dws-console",
+      "changelog-path": "CHANGELOG.md",
+      "skip-github-release": true
+    },
+    "dws-controller": {
+      "release-type": "maven",
+      "component": "dws-controller",
+      "changelog-path": "CHANGELOG.md",
+      "skip-github-release": true,
+      "skip-snapshot": true
+    },
+    "dws-orchestrator": {
+      "release-type": "maven",
+      "component": "dws-orchestrator",
+      "changelog-path": "CHANGELOG.md",
+      "skip-github-release": true,
+      "skip-snapshot": true
+    },
+    "dws-step": {
+      "release-type": "maven",
+      "component": "dws-step",
+      "changelog-path": "CHANGELOG.md",
+      "skip-github-release": true,
+      "skip-snapshot": true
+    },
+    "dws-call-http": {
+      "release-type": "simple",
+      "component": "dws-call-http",
+      "changelog-path": "CHANGELOG.md",
+      "version-file": "version.txt",
+      "skip-github-release": true
+    },
+    "dws-call-grpc": {
+      "release-type": "simple",
+      "component": "dws-call-grpc",
+      "changelog-path": "CHANGELOG.md",
+      "version-file": "version.txt",
+      "skip-github-release": true
+    },
+    "dws-call-openapi": {
+      "release-type": "node",
+      "component": "dws-call-openapi",
+      "changelog-path": "CHANGELOG.md",
+      "skip-github-release": true
+    },
+    "dws-call-asyncapi": {
+      "release-type": "node",
+      "component": "dws-call-asyncapi",
+      "changelog-path": "CHANGELOG.md",
+      "skip-github-release": true
+    },
+    "dws-jq": {
+      "release-type": "simple",
+      "component": "dws-jq",
+      "changelog-path": "CHANGELOG.md",
+      "version-file": "version.txt",
+      "initial-version": "0.1.0",
+      "skip-github-release": true
+    },
+    "dws-run": {
+      "release-type": "simple",
+      "component": "dws-run",
+      "changelog-path": "CHANGELOG.md",
+      "version-file": "version.txt",
+      "skip-github-release": true
+    },
+    "dws-call-a2a": {
+      "release-type": "python",
+      "component": "dws-call-a2a",
+      "changelog-path": "CHANGELOG.md",
+      "skip-github-release": true
+    },
+    "dws-flow": {
+      "release-type": "simple",
+      "component": "dws-flow",
+      "changelog-path": "CHANGELOG.md",
+      "version-file": "version.txt",
+      "skip-github-release": true
+    },
+    "dws-schedule-time": {
+      "release-type": "simple",
+      "component": "dws-schedule-time",
+      "changelog-path": "CHANGELOG.md",
+      "version-file": "version.txt",
+      "initial-version": "0.1.0",
+      "skip-github-release": true
+    },
+    "dws-mid-basic": {
+      "release-type": "simple",
+      "component": "dws-mid-basic",
+      "changelog-path": "CHANGELOG.md",
+      "version-file": "version.txt",
+      "initial-version": "0.1.0",
+      "skip-github-release": true
+    },
+    "dws-mid-bearer": {
+      "release-type": "simple",
+      "component": "dws-mid-bearer",
+      "changelog-path": "CHANGELOG.md",
+      "version-file": "version.txt",
+      "initial-version": "0.1.0",
+      "skip-github-release": true
+    }
+  }
+}

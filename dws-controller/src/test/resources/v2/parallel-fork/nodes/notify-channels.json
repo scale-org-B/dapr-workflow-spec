@@ -1,0 +1,13 @@
+{
+  "workflow" : "notify-order",
+  "version" : "notify-order@<versionId>",
+  "nodeId" : "notify-channels",
+  "kind" : "flow",
+  "scope" : "fork",
+  "tasks" : [ ],
+  "children" : {
+    "notifyRecipients" : "notify-recipients",
+    "writeAudit" : "write-audit"
+  },
+  "forkMode" : "all"
+}

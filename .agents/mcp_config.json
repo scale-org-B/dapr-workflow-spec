@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "dws-gateway": { "serverUrl": "http://127.0.0.1:17321/mcp" }
+  }
+}

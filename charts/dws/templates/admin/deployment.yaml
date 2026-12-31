@@ -1,0 +1,184 @@
+{{- if .Values.admin.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "dws.admin.fullname" . }}
+  namespace: {{ include "dws.namespace" . }}
+  labels:
+    {{- include "dws.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admin
+spec:
+  replicas: {{ .Values.admin.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "dws.admin.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "dws.labels" . | nindent 8 }}
+        app.kubernetes.io/component: admin
+      {{- /*
+        The Dapr sidecar contract is required by any feature that depends on the sidecar, not
+        just by dapr.enabled (which only controls whether THIS chart installs Dapr): auth needs
+        the sidecar to run the bearer middleware, and observability needs it to export spans.
+      */}}
+      {{- if or .Values.dapr.enabled .Values.auth.enabled .Values.observability.enabled }}
+      annotations:
+        dapr.io/enabled: "true"
+        dapr.io/app-id: {{ include "dws.admin.fullname" . | quote }}
+        dapr.io/app-port: "3000"
+        {{- /*
+          One shared Configuration carries the auth pipeline, the observability tracing block,
+          or both (templates/admin/configuration.yaml). dapr.io/config is single-valued, so this
+          annotation follows EITHER feature toggle and can only ever name one resource.
+        */}}
+        {{- if or .Values.auth.enabled .Values.observability.enabled }}
+        dapr.io/config: {{ include "dws.admin.configName" . | quote }}
+        {{- end }}
+        {{- if .Values.auth.enabled }}
+        # Dapr's app-facing HTTP API (port 3500) binds to loopback only ([::1]/127.0.0.1) by
+        # default -- reachable from the admin container in the same pod, but NOT through any
+        # Kubernetes Service, because kube-proxy's DNAT still targets the pod's real interface
+        # IP, which loopback-only daprd never listens on. Both admin Service shapes that front
+        # 3500 (the migration-window dapr-http port and the gateway-mode sidecar-only port, see
+        # templates/admin/service.yaml) depend on daprd actually accepting that traffic, so widen
+        # the bind address whenever the sidecar is Service-exposed. Discovered via a live
+        # Gateway/APISIX run that got ECONNREFUSED at the APISIX->sidecar hop (502) with this
+        # annotation absent; scripts/verify-gateway-sse-path.sh proves live traffic reaches the
+        # sidecar with it present.
+        #
+        # Stays gated on auth alone: only the auth topology puts a Service in front of port 3500.
+        # Observability does not expose the sidecar, so enabling it must not widen this bind.
+        dapr.io/sidecar-listen-addresses: "[::],0.0.0.0"
+        {{- /*
+          Dapr machine-auth tokens (auth roadmap Phase 10, templates/auth/api-token-secrets.yaml):
+          the sidecar API requires the first token, and the sidecar attaches the second to every
+          call into the app port so dws-admin can reject anyone else (the pod-IP:3000 bypass).
+          daprd reads both at startup, so pods must restart after a change.
+        */}}
+        dapr.io/api-token-secret: {{ include "dws.apiTokens.secretName" (dict "root" . "component" "admin" "kind" "daprApi") | quote }}
+        dapr.io/app-token-secret: {{ include "dws.apiTokens.secretName" (dict "root" . "component" "admin" "kind" "appApi") | quote }}
+        {{- end }}
+        {{- /*
+          OpenTelemetry Node.js agent injection, targeted at the `admin` container only — an
+          untargeted annotation would make the Operator try to instrument the daprd sidecar too.
+          Emits nothing when observability is disabled.
+        */}}
+        {{- with (include "dws.observability.podAnnotations" (dict "root" . "language" "nodejs" "container" "admin")) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    spec:
+      {{- if include "dws.imagePullServiceAccount.enabled" . }}
+      serviceAccountName: {{ include "dws.task.serviceAccountName" . }}
+      {{- end }}
+      {{- include "dws.component.scheduling" (dict "root" . "component" .Values.admin) | nindent 6 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- $wantPostgresWait := .Values.postgresql.enabled }}
+      {{- $wantRedisWait := and .Values.dapr.enabled (not .Values.redis.external.host) }}
+      {{- if or $wantPostgresWait $wantRedisWait }}
+      initContainers:
+        # Bitnami subcharts (postgresql, redis) don't gate the app pod's startup
+        # on their own readiness — helm applies everything in one pass, so the
+        # admin pod races the backing services. Postgres-not-ready crashes the
+        # admin container mid-migration (ECONNREFUSED on port 5432); Redis-not-
+        # ready fatally exits the daprd sidecar during pubsub.redis Component
+        # init (`connect: connection refused` — pubsub.redis returns error
+        # synchronously, so `spec.initTimeout` on the Component does not save it).
+        # Wait for both TCP ports here so admin's containers start into a
+        # reachable dependency set.
+        {{- if $wantPostgresWait }}
+        - name: wait-for-postgres
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              until nc -z {{ include "dws.postgres.host" . }} 5432; do
+                echo "waiting for postgres {{ include "dws.postgres.host" . }}:5432" >&2
+                sleep 2
+              done
+        {{- end }}
+        {{- if $wantRedisWait }}
+        - name: wait-for-redis
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              # Strip the :port suffix off dws.redis.host — nc wants host and
+              # port as separate args.
+              host_port='{{ include "dws.redis.host" . }}'
+              host=${host_port%:*}
+              port=${host_port##*:}
+              until nc -z "$host" "$port"; do
+                echo "waiting for redis $host:$port" >&2
+                sleep 2
+              done
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: admin
+          image: "{{ .Values.admin.image.repository }}:{{ .Values.admin.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.admin.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  {{- if .Values.postgresql.enabled }}
+                  name: {{ include "dws.postgres.fullname" . }}
+                  key: database-url
+                  {{- else if .Values.admin.database.existingSecret }}
+                  name: {{ .Values.admin.database.existingSecret }}
+                  key: {{ .Values.admin.database.existingSecretKey | default "url" }}
+                  {{- else }}
+                  name: {{ include "dws.admin.fullname" . }}
+                  key: database-url
+                  {{- end }}
+            - name: RUN_MIGRATIONS_ON_BOOT
+              value: "true"
+            {{- /*
+              Same widened gate as the annotations above: the admin app only talks to its
+              sidecar when one is actually present, which any of the three toggles implies.
+            */}}
+            {{- if or .Values.dapr.enabled .Values.auth.enabled .Values.observability.enabled }}
+            - name: DAPR_PUBSUB_NAME
+              value: {{ .Values.admin.pubsub.name | quote }}
+            - name: DAPR_PUBSUB_TOPIC
+              value: {{ .Values.admin.pubsub.topic | quote }}
+            - name: DAPR_CONTROLLER_APP_ID
+              value: {{ include "dws.controller.fullname" . | quote }}
+            {{- end }}
+            {{- if .Values.auth.enabled }}
+            {{- /*
+              Set explicitly from the Secrets rather than relying on the Dapr injector to populate
+              them in the app container (it differs across Dapr versions, and a missing or
+              duplicate variable is a silent failure). DAPR_API_TOKEN is what dws-admin sends to
+              its own sidecar; APP_API_TOKEN is what it requires from callers on :3000. Always a
+              secretKeyRef, never a literal. Names are the chart <-> dws-admin env contract.
+            */}}
+            - name: DAPR_API_TOKEN
+              {{- include "dws.apiTokens.secretKeyRef" (dict "root" . "component" "admin" "kind" "daprApi") | nindent 14 }}
+            - name: APP_API_TOKEN
+              {{- include "dws.apiTokens.secretKeyRef" (dict "root" . "component" "admin" "kind" "appApi") | nindent 14 }}
+            {{- end }}
+            {{- with (include "dws.observability.logFormatEnv" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          resources:
+            {{- include "dws.component.resources" (dict "root" . "component" .Values.admin) | nindent 12 }}
+{{- end }}

@@ -1,0 +1,10 @@
+{
+  "workflow" : "approval-reminder",
+  "version" : "approval-reminder@<versionId>",
+  "nodeId" : "reminder-delay",
+  "kind" : "flow",
+  "scope" : "wait",
+  "tasks" : [ ],
+  "children" : { },
+  "wait" : "PT5M"
+}

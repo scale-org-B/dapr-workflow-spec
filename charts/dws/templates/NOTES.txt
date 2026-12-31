@@ -1,0 +1,81 @@
+{{- if .Values.apiGateway.enabled }}
+The shared API Gateway is enabled. Console and admin share one Gateway API front door
+(GatewayClass {{ include "dws.apiGateway.className" . }}, Gateway {{ include "dws.apiGateway.gatewayName" . }}):
+  - `/dws-admin/*` routes through Dapr service invocation to the dws-admin sidecar's
+    bearer-gated middleware (dws-admin's app port is not directly reachable).
+  - every other path routes to dws-console.
+{{- if .Values.apisix.enabled }}
+APISIX is bundled with this release. Find its externally reachable address with:
+
+  kubectl get svc -n {{ include "dws.namespace" . }} -l app.kubernetes.io/instance={{ .Release.Name }} -l app.kubernetes.io/name=apisix
+{{- else }}
+APISIX/Gateway API is externally managed (apisix.enabled=false); this chart only renders the
+GatewayClass/Gateway/HTTPRoute objects, bound to apiGateway.external.gatewayProxyName.
+{{- end }}
+{{- end }}
+{{- if .Values.auth.enabled }}
+
+Dapr machine-auth tokens are enabled (auth.enabled=true). The tokens live in these Secrets, each
+under the key `token`:
+{{- if .Values.admin.enabled }}
+  - {{ include "dws.apiTokens.secretName" (dict "root" . "component" "admin" "kind" "daprApi") }}  (admin sidecar API token{{ if and .Values.apiGateway.enabled .Values.apisix.enabled }}; the bundled APISIX injects it{{ end }})
+  - {{ include "dws.apiTokens.secretName" (dict "root" . "component" "admin" "kind" "appApi") }}  (admin app-port token)
+{{- end }}
+{{- if .Values.controller.enabled }}
+  - {{ include "dws.apiTokens.secretName" (dict "root" . "component" "controller" "kind" "daprApi") }}  (controller sidecar API token)
+{{- end }}
+{{- if .Values.scheduleTime.enabled }}
+  - {{ include "dws.apiTokens.secretName" (dict "root" . "component" "schedule-time" "kind" "daprApi") }}  (dws-schedule-time sidecar API token)
+{{- end }}
+This chart never prints a token. daprd reads its token only at startup, so after every install,
+upgrade or token rotation restart the pods that use them and wait for the rollout:
+
+  kubectl rollout restart -n {{ include "dws.namespace" . }}{{ if .Values.admin.enabled }} deployment/{{ include "dws.admin.fullname" . }}{{ end }}{{ if .Values.controller.enabled }} deployment/{{ include "dws.controller.fullname" . }}{{ end }}{{ if .Values.scheduleTime.enabled }} deployment/{{ include "dws.scheduleTime.fullname" . }}{{ end }}{{ if and .Values.apiGateway.enabled .Values.apisix.enabled }} {{ ternary "daemonset" "deployment" (.Values.apisix.useDaemonSet | default false) }}/{{ include "dws.apisix.fullname" . }}{{ end }}
+
+A chart-generated token is also stored in the Helm release Secret; supply
+auth.apiTokens.<component>.<kind>.existingSecret to keep it out of Helm. See
+charts/dws/README.md, "Machine-auth tokens".
+{{- if and .Values.apiGateway.enabled (not .Values.apisix.enabled) }}
+The Gateway's APISIX is externally managed: expose the admin Dapr API token Secret above to it as
+the environment variable {{ include "dws.apiGateway.adminTokenEnvName" . }} and list that name in its nginx env allow-list, or every
+/dws-admin request is rejected 401 by the Dapr sidecar.
+{{- end }}
+{{- end }}
+{{- if .Values.dex.enabled }}
+Dex (dws-console's in-chart IdP) is enabled.
+
+Retrieve the bootstrap admin login:
+{{- if .Values.dex.adminUser.existingSecret }}
+
+  kubectl get secret {{ .Values.dex.adminUser.existingSecret }} -n {{ include "dws.namespace" . }} -o jsonpath='{.data.{{ .Values.dex.adminUser.existingSecretKey | default "password" }}}' | base64 -d; echo
+{{- else }}
+
+  kubectl get secret {{ include "dws.dex.adminCredentials.fullname" . }} -n {{ include "dws.namespace" . }} -o jsonpath='{.data.email}' | base64 -d; echo
+  kubectl get secret {{ include "dws.dex.adminCredentials.fullname" . }} -n {{ include "dws.namespace" . }} -o jsonpath='{.data.password}' | base64 -d; echo
+{{- end }}
+{{- end }}
+{{- if .Values.scheduleTime.enabled }}
+
+Workflow time triggers are enabled: deployment/{{ include "dws.scheduleTime.fullname" . }} fires the
+`schedule` block (`every`, `cron`, `after`) of v1 workflows. Definitions that already carry
+`schedule` change nothing until they are redeployed; on their next deploy they start firing, or
+are rejected if their `schedule` is invalid (more than one trigger, sub-second or runtime-expression
+durations, a non-5-field cron) or uses `schedule.on`, which is not supported yet. See
+charts/dws/README.md, "Upgrading to scheduling Phase 6a".
+{{- end }}
+{{- if and .Values.observability.enabled .Values.observability.collector.enabled }}
+
+The bundled OpenTelemetry Collector is enabled (observability.collector.enabled=true): a DaemonSet
+behind the Service dws-otel-collector. DEV/EVAL ONLY: it only prints what it receives to its own stdout, and has
+no backend, persistence or HA. Point observability.otlp.endpoint at a managed collector in production.
+{{- if regexMatch "^https?://dws-otel-collector(\\.[^:/]+)*:(4317|4318)/?$" .Values.observability.otlp.endpoint }}
+
+  kubectl logs -n {{ include "dws.namespace" . }} -l app.kubernetes.io/name=opentelemetry-collector --tail=100
+{{- else }}
+
+WARNING: observability.otlp.endpoint is {{ .Values.observability.otlp.endpoint }}, not the bundled
+collector's Service (dws-otel-collector on port 4318, or 4317 with protocol grpc). Nothing in this
+release sends telemetry to the bundled collector, so it receives nothing. Reset the endpoint to
+http://dws-otel-collector:4318, or set observability.collector.enabled=false.
+{{- end }}
+{{- end }}

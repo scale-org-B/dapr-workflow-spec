@@ -1,0 +1,842 @@
+# Default values for dws.
+# This is a YAML-formatted file.
+# Declare variables to be passed into your templates.
+
+# Namespace to deploy into. Defaults to the release namespace when empty.
+namespaceOverride: ""
+
+# Chart-wide globals. security.allowInsecureImages lets the Bitnami postgresql AND redis
+# subcharts run the relocated docker.io/bitnamilegacy images (see postgresql.image and
+# redis.image below); it has no effect when both subcharts are disabled.
+global:
+  security:
+    allowInsecureImages: true
+
+# Defaults for every chart-owned Deployment (controller, admin, and console).
+# Component `resources`, `nodeSelector`, and `affinity` maps deep-merge with these defaults;
+# a non-empty component `tolerations` list replaces defaults.tolerations. Override only the
+# settings that differ for a component. PostgreSQL is an upstream StatefulSet subchart, so its
+# equivalent fields remain under postgresql.primary rather than this template helper.
+defaults:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Dapr control plane, provided by the upstream dapr/dapr chart as a conditional dependency
+# (see Chart.yaml). When true (the default), the chart installs Dapr as part of the release.
+# When false, no Dapr control-plane resources are installed by this chart and a preflight check fails
+# install/upgrade unless Dapr CRDs are already present in the cluster (i.e. Dapr is managed
+# externally).
+dapr:
+  enabled: true
+  # Admission injection is a one-shot decision made at Pod creation time. The shared
+  # post-install/post-upgrade hook self-heals both a same-release Dapr injector race and, when
+  # observability is enabled, a same-release Instrumentation ordering race. It deletes only a
+  # workload Pod that missed the expected sidecar/agent so the replacement is admitted again.
+  readyHook:
+    image:
+      repository: docker.io/alpine/k8s
+      tag: "1.31.1"
+      pullPolicy: IfNotPresent
+
+# dws-controller control plane (Phase 2). Toggle the whole stack with controller.enabled.
+# The controller does not expose an Ingress: it only makes outbound Dapr calls and has no
+# browser-facing API. Its ClusterIP Service remains available for in-cluster clients.
+controller:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: ghcr.io/tonylibs/dws-controller
+    tag: "2.0.0"
+    pullPolicy: IfNotPresent
+  service:
+    port: 80
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # Step-image references the controller stamps into per-workflow resources
+  # (rendered as DWS_IMAGES_* env vars on the controller container). Mirrors every
+  # dws.images.* property DwsConfig/ImageCatalog require (dws-controller/src/main/java/
+  # io/dws/controller/config/DwsConfig.java) -- all nine are mandatory config on the
+  # controller side, so every key here must stay populated.
+  #
+  # Each of the eight step images (not orchestrator) also accepts an optional
+  # `imagePullSecrets` override, e.g. `callHttp.imagePullSecrets: [{name: http-cred}]`.
+  # Omitted or null inherits the top-level imagePullSecrets through <fullname>-task. An array,
+  # including [], REPLACES the global list for that image only: the controller runs those steps
+  # as the pull-secret-free <fullname>-task-override ServiceAccount and stamps exactly that list on
+  # the Knative Revision (none for []). <fullname>-task is never changed, so other steps keep
+  # pulling with the global list. Resubmit affected workflows (POST /workflows) to apply a change.
+  images:
+    callHttp:
+      repository: ghcr.io/tonylibs/dws-call-http
+      tag: "0.2.0"
+    callOpenapi:
+      repository: ghcr.io/tonylibs/dws-call-openapi
+      tag: "1.1.0"
+    callGrpc:
+      repository: ghcr.io/tonylibs/dws-call-grpc
+      tag: "0.2.0"
+    callAsyncapi:
+      repository: ghcr.io/tonylibs/dws-call-asyncapi
+      tag: "1.1.0"
+    callA2a:
+      repository: ghcr.io/tonylibs/dws-call-a2a
+      tag: "0.2.0"
+    run:
+      shell:
+        repository: ghcr.io/tonylibs/dws-run-shell
+        tag: "0.2.0"
+      scriptJs:
+        repository: ghcr.io/tonylibs/dws-run-script-js
+        tag: "0.2.0"
+      scriptPython:
+        repository: ghcr.io/tonylibs/dws-run-script-python
+        tag: "0.2.0"
+    orchestrator:
+      repository: ghcr.io/tonylibs/dws-orchestrator
+      tag: "0.3.0"
+
+# dws-schedule-time: fires the time triggers of the DSL `schedule` block (`every`, `cron`,
+# `after`) for v1 workflows (scheduling Phase 6a, docs/adr/0013-time-triggers-in-dws-schedule-time.md).
+# Core layer (ADR 0007), so it is on by default: without it a scheduled workflow deploys but never
+# fires. It watches the trigger ConfigMaps and orchestrator Deployments the controller writes
+# (read-only RBAC), keeps one Dapr job per scheduled workflow, and starts instances through Dapr
+# service invocation of the orchestrator. Its start claims and `after` bookkeeping live in the
+# chart's shared state store Component (<fullname>-actor-statestore), which supports the ETags
+# and TTLs it needs. Values are validated by values.schema.json (unknown keys are rejected).
+scheduleTime:
+  enabled: true
+  # More than one replica is safe: Dapr delivers each job to one replica, and starts are
+  # deduplicated per instance ID through the state-store claim.
+  replicaCount: 1
+  image:
+    repository: ghcr.io/tonylibs/dws-schedule-time
+    tag: "0.2.0"
+    pullPolicy: IfNotPresent
+  # How often the current instance of an `after` workflow is polled for a terminal status
+  # (ISO-8601 duration, at least 1 s). Rendered as DWS_SCHEDULE_TIME_AFTER_POLL_INTERVAL.
+  afterPollInterval: PT15S
+  # TTL of the per-instance start claims in the state store (ISO-8601 duration). Rendered as
+  # DWS_SCHEDULE_TIME_CLAIM_TTL.
+  claimTtl: PT24H
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Dapr-native JWT authentication for the controller (dws-console auth roadmap Phase 2,
+# docs/roadmaps/dws-auth.md). Off by default so existing releases keep working; enabling
+# switches the controller Service to front the Dapr sidecar port (3500) so no caller can
+# bypass the middleware by hitting the app port directly.
+#
+# Two configuration modes:
+#
+#   (a) External OIDC (production shape):
+#       auth.enabled=true
+#       auth.issuer=https://idp.example.com          # OIDC discovery root
+#       auth.audience=dws-controller                 # `aud` claim the token must carry
+#       auth.jwksURL=https://idp.example.com/keys    # optional; discovered from issuer when unset
+#
+#   (b) In-chart Dex (dev/quickstart, requires dex.enabled=true):
+#       auth.enabled=true
+#       auth.dex.enabled=true
+#       # issuer / audience / jwksURL are derived from the Dex config; do not set them.
+#
+# Enabling auth.enabled without either (a) or (b) fails render with an explicit error.
+auth:
+  enabled: false
+  # Mode (b), an external IdP: issuer/audience are required, jwksURL optional (discovered from
+  # the issuer when empty). Ignored in mode (a) below, except jwksURL, which overrides there too.
+  issuer: ""
+  audience: ""
+  jwksURL: ""
+  dex:
+    # Mode (a): check tokens from the in-chart Dex (requires dex.enabled=true). Issuer is the
+    # resolved dex.issuer, audience the dws-console client id. JWKS: with apiGateway.enabled=true
+    # the sidecars fetch Dex's keys in-cluster
+    # (http://<dex Service>.<namespace>.svc.cluster.local:5556/dex/keys), because the public
+    # hostname usually does not resolve inside pods; otherwise <issuer>/keys.
+    enabled: false
+  # Dapr machine-auth tokens (auth roadmap Phase 10; charts/dws/README.md, "Machine-auth tokens").
+  # Rendered ONLY when auth.enabled=true; there is no separate switch (auth.enabled=false is the
+  # kill switch). Two kinds of token, one Secret per (component, kind), each holding the token
+  # under the key `token` (Dapr's contract for dapr.io/api-token-secret / dapr.io/app-token-secret):
+  #   daprApi  the `dapr-api-token` a caller must present to that component's sidecar API.
+  #   appApi   the token Dapr attaches when the sidecar calls the app (the app must check it).
+  # By default the chart generates each token (48 random characters) into a Secret named
+  # <release>-<component>-<dapr-api|app-api>-token and keeps it stable across `helm upgrade`.
+  # A generated token is readable by anyone who can read the Helm release Secret; for production
+  # create the Secret yourself and name it below, which keeps the token out of Helm entirely:
+  #   kubectl create secret generic my-admin-dapr-token --from-literal=token="$(openssl rand -hex 24)"
+  # daprd reads the token at startup, so restart the affected pods after install, upgrade or
+  # rotation (the post-install NOTES print the exact commands).
+  apiTokens:
+    admin:
+      daprApi:
+        # Existing Secret (same namespace, key `token`) to use instead of a chart-generated one.
+        # When set, the bundled APISIX must read the SAME Secret: override apisix.extraEnvVars
+        # below, or render fails with a message naming both Secrets.
+        existingSecret: ""
+      appApi:
+        # Existing Secret (key `token`) for the token dws-admin's sidecar attaches to calls into
+        # the dws-admin app port (:3000); dws-admin rejects every other caller.
+        existingSecret: ""
+    controller:
+      daprApi:
+        # Existing Secret (key `token`) for dws-controller's sidecar API token. The controller
+        # container receives it as DAPR_API_TOKEN so its own event publishing keeps working.
+        existingSecret: ""
+      appApi:
+        # RESERVED for a follow-up change (dws-controller's app-port check). Documented here so
+        # the value shape is stable; NOT rendered or consulted by this chart version.
+        existingSecret: ""
+    scheduleTime:
+      daprApi:
+        # Existing Secret (key `token`) for dws-schedule-time's sidecar API token (Secret
+        # <release>-schedule-time-dapr-api-token otherwise). The scheduler container receives it
+        # as DAPR_API_TOKEN for its jobs, state and service-invocation calls to that sidecar.
+        existingSecret: ""
+
+# Apache APISIX (auth roadmap §2b, docs/roadmaps/dws-auth.md): the optional Gateway API data
+# plane + ingress controller backing the shared console/admin front door (see apiGateway below).
+# Off by default — apisix.enabled only controls whether THIS chart installs its own bundled
+# APISIX; it is independent from apiGateway.enabled, which controls whether DWS's own
+# GatewayClass/Gateway/HTTPRoutes render at all. That split lets an operator point
+# apiGateway.enabled=true at an externally managed APISIX/Gateway API controller instead
+# (see apiGateway.external.gatewayProxyName) without this chart ever assuming a platform-wide
+# APISIX install. Values under apisix.* flow straight into the upstream apache/apisix-helm-chart
+# subchart (https://github.com/apache/apisix-helm-chart/tree/apisix-2.16.0/charts/apisix) — the
+# nested ingress-controller block configures that subchart's own bundled apisix-ingress-controller
+# child the same way.
+#
+# IMPORTANT for migrating an EXISTING release: apisix.enabled=true only self-bootstraps its CRDs
+# and bundled etcd on a brand-new `helm install`; flipping it on via `helm upgrade` on a release
+# that never had it deadlocks (see the apiGateway comment block below for why, and
+# charts/dws/README.md#upgrading-from-a-pre-gateway-release for the verified recipe).
+apisix:
+  enabled: false
+  # Admin Dapr API token injection (auth roadmap Phase 10; openspec auth-phase-10-api-tokens D4).
+  # The admin HTTPRoute sets the `dapr-api-token` request header to `$env://DWS_ADMIN_DAPR_API_TOKEN`
+  # (a reference APISIX resolves from its own environment, so the token never appears in a
+  # manifest). Two settings make that variable exist in the bundled APISIX, and BOTH are required:
+  #   1. extraEnvVars (here)   puts DWS_ADMIN_DAPR_API_TOKEN in the pod, from the admin Dapr API
+  #                            token Secret. The entries are run through `tpl` by the APISIX
+  #                            subchart, whose .Release.Name is this release's name.
+  #   2. apisix.nginx.envs     (below, nested under the subchart's own `apisix:` key) emits the
+  #                            nginx `env` directive that lets worker processes read it.
+  # If you set auth.apiTokens.admin.daprApi.existingSecret, change the Secret name here to match;
+  # rendering fails (naming both Secrets) if they disagree, or if either setting is dropped.
+  # The reference is `optional: true` (issue #177): the Secret only exists with auth.enabled=true
+  # and admin.enabled=true, and the APISIX subchart cannot see those values, so with auth or admin
+  # off kubelet starts APISIX with the variable unset (nothing reads it: there is no admin route
+  # then). With the Secret present it resolves as usual. Create an operator Secret before APISIX
+  # starts, or restart APISIX afterwards, as for any token change, and likewise after turning
+  # auth/admin on for a release that already runs APISIX (its pod template does not change, so
+  # `helm upgrade` does not restart it). To make APISIX fail fast on a
+  # missing Secret instead, override this entry without `optional`; the render guard accepts both.
+  # Verified live on docker-desktop 2026-10-31: APISIX 3.17 resolves `$env://` inside the route's proxy-rewrite header
+  # and the ingress controller merges it with the URLRewrite filter; see the
+  # tasks 1.x spike in openspec/changes/auth-phase-10-api-tokens; see the chart README.
+  extraEnvVars:
+    - name: DWS_ADMIN_DAPR_API_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: "{{ .Release.Name }}-admin-dapr-api-token"
+          key: token
+          optional: true
+  apisix:
+    nginx:
+      envs:
+        - DWS_ADMIN_DAPR_API_TOKEN
+    # APISIX's HTTPS listener (container port 9443, exposed as Service port 443). Set it to true
+    # whenever apiGateway.tls.enabled=true: without it the Gateway's HTTPS:443 listener has no
+    # data-plane port behind it. Helm cannot set a subchart value from a parent value, so the
+    # chart cannot turn this on for you; rendering fails instead when apiGateway.tls.enabled=true
+    # and this is false (bundled APISIX only).
+    ssl:
+      enabled: false
+  service:
+    type: ClusterIP
+    # The upstream apisix subchart's own default (externalTrafficPolicy: Cluster) is only valid
+    # for NodePort/LoadBalancer Services; left at that default alongside type: ClusterIP above,
+    # a real API server rejects the rendered Service outright ("may only be set for
+    # externally-accessible services") — this was never caught by helm lint/template (which
+    # don't run Kubernetes' apimachinery validation) and only surfaces on a live install. Clear
+    # it here so a plain `apisix.enabled=true` bundled install actually deploys.
+    externalTrafficPolicy: ""
+  # apisix-ingress-controller is APISIX's own conditional child dependency (Gateway API
+  # reconciliation). Keep it enabled whenever apisix.enabled=true — DWS's Gateway/HTTPRoute
+  # objects have no controller to reconcile them otherwise.
+  ingress-controller:
+    enabled: true
+    config:
+      disableGatewayAPI: false
+      # "off", not the controller's default `auto`. With `auto` the controller adds
+      # `vars: [["server_port", "in", [<Gateway listener ports>]]]` to every route it
+      # translates, and APISIX compares server_port with the port it physically listens on
+      # (9080/9443 in the pod), not the Gateway listener ports (80/443). Nothing ever matches:
+      # every request gets `404 Route Not Found`, on HTTP and HTTPS alike (verified live on
+      # docker-desktop with hostname + TLS; newer controllers skip the check when every listener
+      # has a hostname, the one bundled with apisix chart 2.16.0 does not). The Gateway's
+      # listener ports always differ from APISIX's container ports here, so the check can never
+      # help. Keep the quotes: bare `off` is YAML false, which the subchart's
+      # `default "auto"` turns back into auto (rendering fails on a boolean here).
+      listenerPortMatchMode: "off"
+    gatewayProxy:
+      # DWS owns creating its own release/namespace-qualified GatewayProxy
+      # (templates/api-gateway/gatewayproxy.yaml) rather than using the ingress-controller's
+      # single implicit default, so two DWS releases in the same cluster don't collide.
+      createDefault: false
+
+# apiGateway (auth roadmap §2b, docs/roadmaps/dws-auth.md): the shared Kubernetes Gateway API
+# front door for dws-console and dws-admin, superseding the old chart-bundled nginx
+# admin-gateway and the console's plain Ingress. Off by default so `helm upgrade` is a
+# topological no-op unless the operator opts in. When enabled, requires auth.enabled=true,
+# admin.enabled=true, and console.enabled=true — the Gateway has no admin bearer middleware or
+# backend to route to otherwise.
+#
+# Two operating modes, selected by apisix.enabled above:
+#   (a) Bundled APISIX (apisix.enabled=true): this chart creates its own namespaced
+#       GatewayProxy bound to the bundled APISIX control plane's admin API.
+#   (b) External APISIX (apisix.enabled=false): apiGateway.external.gatewayProxyName MUST name
+#       an existing GatewayProxy managed outside this chart; a render-time preflight check
+#       requires Gateway API v1 and APISIX apisix.apache.org/v1alpha1 CRDs to already be present
+#       (see templates/_preflight.tpl).
+#
+# MIGRATING AN EXISTING RELEASE (verified live, see charts/dws/README.md#upgrading-from-a-pre-
+# gateway-release and scripts/verify-console-ingress-migration.sh): mode (a), bundled APISIX,
+# can ONLY be turned on via a brand-new `helm install`. Enabling apisix.enabled=true via
+# `helm upgrade` on a release that never had it before deadlocks on the bundled Bitnami-etcd
+# sub-chart's `pre-upgrade` hook — that hook requires a JWT Secret that only the main manifest
+# sync (which never runs, because the hook blocks first) would create, and Helm never re-applies
+# a subchart's crds/ directory on upgrade in the first place. This never surfaces in
+# `helm template`/`helm lint`, only on a real cluster. For an EXISTING release migrating off
+# console.ingress.enabled=true, use mode (b) instead: install APISIX as its own separate Helm
+# release first, then point apiGateway.external.gatewayProxyName at a GatewayProxy bound to it.
+apiGateway:
+  enabled: false
+  # Whether this chart creates the (cluster-scoped) GatewayClass. Set to false and provide
+  # gatewayClassName to attach to an operator-owned GatewayClass instead — useful when another
+  # release or platform team already owns one APISIX-controller GatewayClass per cluster.
+  createGatewayClass: true
+  # Explicit GatewayClass name. Required when createGatewayClass=false. When createGatewayClass
+  # is true and this is left empty, the chart derives a release-and-namespace-qualified name
+  # (see dws.apiGateway.className in _helpers.tpl) so multiple releases/namespaces never collide
+  # on the one cluster-scoped GatewayClass resource.
+  gatewayClassName: ""
+  # The APISIX ingress controller's registered controllerName. Only change this if a different
+  # APISIX ingress-controller release/version registers under another name.
+  controllerName: apisix.apache.org/apisix-ingress-controller
+  # Public hostname the Gateway listener answers on. Left empty, the listener has no hostname
+  # restriction (matches any Host header) — set this for a real deployment alongside TLS below.
+  # With dex.enabled=true it is also the login hostname (roadmap 12.3c): Dex is routed at /dex and
+  # dex.issuer / dex.consoleRedirectURI default to <scheme>://<hostname>/dex and <scheme>://<hostname>/.
+  hostname: ""
+  tls:
+    enabled: false
+    # Name of an existing Kubernetes TLS Secret (same namespace as the release) the Gateway's
+    # HTTPS listener terminates with. Required when tls.enabled=true.
+    certificateName: ""
+  external:
+    # Required when apisix.enabled=false: the name of an existing, externally managed APISIX
+    # GatewayProxy (apisix.apache.org/v1alpha1) in the release namespace that the Gateway binds
+    # to. Ignored when apisix.enabled=true (this chart creates its own).
+    gatewayProxyName: ""
+
+# admin-gateway is REMOVED (auth roadmap §2b). The chart-bundled nginx reverse proxy and its
+# CORS preflight relay are superseded by the shared Gateway API front door above — see
+# apiGateway.enabled and apisix.enabled. There is no adminGateway.* value contract anymore;
+# any persisted adminGateway.* values are simply unrecognized/ignored by this chart version.
+
+# dws-admin read model service. Toggle the whole stack with admin.enabled.
+admin:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: ghcr.io/tonylibs/dws-admin
+    tag: "0.4.0"
+    pullPolicy: IfNotPresent
+  service:
+    port: 3000
+  # No admin.ingress block is rendered yet. The runtime-config shim must first let each
+  # console install select its admin URL; until then, operators own any same-origin route.
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # Database connection. When postgresql.enabled is true (default), DATABASE_URL is
+  # resolved automatically from the in-chart Postgres — leave these unset. Set one of
+  # the two below only when postgresql.enabled is false (external/managed database):
+  #   database.url: a literal connection string admin owns as its own Secret
+  #   database.existingSecret/existingSecretKey: an operator-provided Secret/key
+  database:
+    url: ""
+    existingSecret: ""
+    existingSecretKey: ""
+  pubsub:
+    name: pubsub
+    topic: dws.events
+
+# In-chart Postgres backing dws-admin's read model (dev/eval-grade), provided by the
+# upstream Bitnami postgresql subchart. Set postgresql.enabled to false to point admin at
+# an external/managed database instead. Values here flow straight into the subchart —
+# see https://github.com/bitnami/charts/tree/main/bitnami/postgresql for the full schema.
+postgresql:
+  enabled: true
+  # Single-node dev/eval deployment.
+  architecture: standalone
+  # Bitnami relocated its free container images out of docker.io/bitnami; the tags this
+  # chart version pins now live under docker.io/bitnamilegacy. Point the image there and
+  # allow the non-default repository (see global.security.allowInsecureImages below).
+  image:
+    repository: bitnamilegacy/postgresql
+  auth:
+    username: dws
+    password: dws
+    database: dws_admin
+  primary:
+    # PostgreSQL is a StatefulSet from the upstream subchart, not a chart-owned Deployment.
+    # Keep its scheduling shape aligned with defaults above; it cannot use the parent helper.
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 512Mi
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    persistence:
+      size: 1Gi
+    # kind/dev clusters: skip the default-on NetworkPolicy so admin can reach Postgres freely.
+    networkPolicy:
+      enabled: false
+
+# dws-console web UI. Disabled by default: enable per install once you have a plan for how the
+# browser will reach dws-admin (see the VITE_DWS_ADMIN_URL note below).
+#
+# VITE_DWS_ADMIN_URL and VITE_OIDC_* are Vite build args — Vite inlines them into the client bundle
+# at build time, so their values are baked into the image (see dws-console/Dockerfile). They are NOT
+# runtime environment variables: setting them on this Deployment has no effect. The published
+# ghcr.io/tonylibs/dws-console image ships with the Dockerfile default `/dws-admin` and unset OIDC
+# settings, which assume an ingress in front routes `/dws-admin/*` to the dws-admin Service.
+# Operators needing split origins or in-chart Dex must rebuild the image, for example:
+# `docker build --build-arg VITE_DWS_ADMIN_URL=https://admin.example
+# --build-arg VITE_OIDC_ISSUER_URI=https://dex.example --build-arg VITE_OIDC_CLIENT_ID=dws-console .`
+# A proper per-install runtime-config shim served by server.js is an open item on the helm-packaging
+# roadmap.
+console:
+  enabled: false
+  replicaCount: 1
+  image:
+    repository: ghcr.io/tonylibs/dws-console
+    tag: "0.3.0"
+    pullPolicy: IfNotPresent
+  service:
+    port: 80
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # REMOVED (auth roadmap §2b): the chart-owned console Ingress template is gone, superseded by
+  # the shared apiGateway Gateway API front door above (see apiGateway.enabled, apiGateway.hostname,
+  # apiGateway.tls). ingress.enabled is kept ONLY as a deprecation trap — a leftover
+  # console.ingress.enabled=true in a prior install's persisted values fails render/upgrade with
+  # migration guidance (see dws.console.legacyIngress.validate in _helpers.tpl) rather than
+  # silently dropping the route. There is no other console.ingress.* value; className/host/path/
+  # annotations/tls all migrate onto apiGateway.hostname / apiGateway.tls instead.
+  ingress:
+    enabled: false
+
+# Dex, an optional in-chart IdP for dws-console (auth roadmap Phase 0, docs/roadmaps/dws-auth.md),
+# provided by the upstream dexidp/helm-charts "dex" chart as a conditional dependency (see
+# Chart.yaml). Off by default: no consumer wires up to it until a later phase. When enabled, this
+# chart renders Dex's entire config.yaml itself (configSecret.create: false, pointed at
+# configSecret.name below) rather than using the subchart's static values passthrough, so the
+# bootstrap admin's bcrypt hash can be computed in-template — see templates/dex/secrets.yaml.
+dex:
+  enabled: false
+  # Dex's own issuer URL (OIDC discovery + token `iss` claim), must be reachable by the browser
+  # and must equal the issuer the dws-console image was built with (VITE_OIDC_ISSUER_URI).
+  # Left empty, the chart derives it (roadmap 12.3c, "one front door"):
+  #   - apiGateway.enabled=true with apiGateway.hostname set: <scheme>://<hostname>/dex (https when
+  #     apiGateway.tls.enabled), and Dex is served there by the Gateway's /dex HTTPRoute
+  #     (templates/api-gateway/dex-httproute.yaml) — no separate Dex hostname or port-forward;
+  #   - otherwise: the cluster-internal placeholder http://dex.dws.local/dex, which only works for
+  #     in-cluster validation.
+  # Set it explicitly when the browser reaches the Gateway on an origin the hostname alone cannot
+  # express (e.g. a local `kubectl port-forward` on http://localhost:8080 → "http://localhost:8080/dex").
+  # Keep the path /dex whenever the Gateway is on: the /dex route forwards without rewriting.
+  issuer: ""
+  # dws-console's registered OIDC redirect URI (public PKCE client, no client secret).
+  # This MUST be the console's root URL, not a /callback sub-path: the console's OIDC client
+  # completes the Authorization Code + PKCE exchange in place on the app's own root URL and then
+  # restores the route the operator started from, so that root URL is the only redirect URI it
+  # ever sends to Dex. Dex's browser CORS allowlist is derived from this URL's origin, keeping
+  # discovery/token/key requests aligned with the registered redirect. Left empty, the chart
+  # derives it the same way as issuer: <scheme>://<apiGateway.hostname>/ when the Gateway is on with
+  # a hostname, else the console's dev server http://localhost:3000/ (`pnpm dev`).
+  consoleRedirectURI: ""
+  adminUser:
+    # Bootstrap admin identity. The password is generated at install time and never rotated on
+    # upgrade (see design.md) — never set a password here.
+    email: admin@dws.local
+    # Set to have the bootstrap password sourced from an operator-provided Secret instead of the
+    # chart-generated one (mirrors admin.database.existingSecret above).
+    existingSecret: ""
+    existingSecretKey: ""
+  # Points the dex subchart at the chart-rendered config Secret (templates/dex/secrets.yaml)
+  # instead of building its own from a static values passthrough. Keep configSecret.name in sync
+  # if overridden — both this value and that template must agree on the same Secret name.
+  configSecret:
+    create: false
+    name: "dex-config"
+
+# In-chart Redis backing the chart's three Dapr Redis Components (pubsub,
+# dws-definitions, actor state store), provided by the upstream Bitnami redis subchart.
+# There is NO independent redis.enabled toggle — the subchart's install lifecycle
+# follows dapr.enabled (see Chart.yaml). Values here flow straight into the subchart —
+# see https://github.com/bitnami/charts/tree/main/bitnami/redis for the full schema.
+#
+# External Redis: set redis.external.host to override the three Components'
+# redisHost/redisPassword to point at an operator-managed Redis. The built-in Bitnami
+# Redis subchart still installs alongside whenever Dapr is enabled — a documented
+# trade-off (Helm dependency conditions cannot express "AND redis.external.host unset").
+redis:
+  # Single-node dev/eval deployment.
+  architecture: standalone
+  # Bitnami relocated its free container images out of docker.io/bitnami; the tags this
+  # chart version pins now live under docker.io/bitnamilegacy. Point the image there and
+  # allow the non-default repository (see global.security.allowInsecureImages).
+  image:
+    repository: bitnamilegacy/redis
+  auth:
+    password: dws
+  master:
+    persistence:
+      size: 1Gi
+    # kind/dev clusters: skip the default-on NetworkPolicy so Dapr Components can
+    # reach Redis freely.
+    networkPolicy:
+      enabled: false
+  # External Redis override. When external.host is non-empty, the three Dapr Component
+  # templates use it (and external.existingSecret/existingSecretKey) instead of the
+  # built-in Bitnami Redis. Leave empty (default) to use the in-chart Redis.
+  external:
+    host: ""
+    existingSecret: ""
+    existingSecretKey: "redis-password"
+
+# OpenTelemetry observability (docs/roadmaps/observability.md Phase 1). Disabled by default:
+# with observability.enabled=false the chart is a TOPOLOGICAL NO-OP — no Instrumentation CR,
+# no OTLP Secret, no Dapr tracing, no injection annotations, and no observability-only Dapr
+# Configuration render. charts/dws/tests/observability-render-test.sh pins that against a
+# recorded pre-change baseline.
+#
+# PREREQUISITE (not a Chart.yaml dependency): the OpenTelemetry Operator must already be
+# installed in the cluster, pinned to opentelemetry-operator chart 0.123.0 / operator 0.159.0,
+# along with its own cert-manager prerequisite. It is deliberately NOT bundled because
+# cert-manager is a cluster singleton and bundling it risks colliding with an existing install
+# (see docs/roadmaps/observability.md, decision (b)). observability.operator.required drives a
+# fail-fast preflight instead.
+#
+# Phase 1 scope is the chart-managed control plane only: dws-controller (Java agent) and
+# dws-admin (Node.js agent), plus both of their Dapr sidecars. dws-orchestrator, dws-flow,
+# dws-step, and the compiled Knative step Services are later phases.
+observability:
+  # Master switch for every observability resource and pod mutation in this chart.
+  enabled: false
+  otlp:
+    # Where every signal (traces, metrics, logs) is exported. The default names an
+    # in-namespace collector Service called dws-otel-collector. It resolves only when
+    # observability.collector.enabled=true (the dev/eval bundled collector, below) or when you
+    # run a collector of that name yourself; in production point it at your own collector or
+    # managed OTLP endpoint instead.
+    #
+    # Must be a BASE endpoint with a scheme and no signal path: the agents append /v1/traces,
+    # /v1/metrics and /v1/logs themselves. The scheme is required (it becomes the application
+    # agents' OTEL_EXPORTER_OTLP_ENDPOINT) and also derives Dapr's tracing.otel.isSecure; the
+    # chart strips it on the way into Dapr, whose endpointAddress wants a bare host:port.
+    endpoint: http://dws-otel-collector:4318
+    # OTLP transport used by the application agents: http/protobuf or grpc. The Dapr
+    # sidecars use the same endpoint; http/protobuf is mapped to Dapr's own "http"
+    # protocol vocabulary by the chart (see templates/*/configuration.yaml).
+    protocol: http/protobuf
+    # Inline OTLP headers (e.g. a SaaS backend API key). When non-empty and
+    # existingSecret is unset, the chart renders ONE Opaque Secret whose `headers` key
+    # holds the deterministic comma-separated key=value list OTLP expects, and the
+    # Instrumentation resource reads OTEL_EXPORTER_OTLP_HEADERS from it. Values are never
+    # inlined into the Instrumentation resource. A comma in a header name or value is rejected
+    # at render time: it is the list separator and the format has no escape for it — use
+    # existingSecret for any header this format cannot represent.
+    headers: {}
+    # Operator-managed Secret holding the same `headers` key. Takes precedence over
+    # otlp.headers — when set, the chart references it and renders no Secret of its own
+    # (mirrors the admin.database.existingSecret precedence pattern).
+    existingSecret: ""
+  traces:
+    enabled: true
+    # Application-agent sampling rate, used as the parentbased_traceidratio argument on the
+    # Instrumentation resource. The APPLICATION AGENT IS THE ONLY SAMPLING ROOT: every Dapr
+    # Configuration this chart renders pins samplingRate: "1" so daprd honours the parent's
+    # decision instead of making a second, independent probabilistic one (ADR 0005 Decision 2).
+    # Changing this value never changes the Dapr sampling value.
+    samplingRate: 0.1
+    # Reserved for a later phase's sidecar span-volume control. Phase 1 always exports Dapr
+    # spans when observability is enabled.
+    daprSpans: true
+  metrics:
+    enabled: true
+  logs:
+    # Gates log delivery: with observability.enabled=true this renders DWS_LOG_FORMAT on the
+    # controller and admin (and, through the controller, on compiled orchestrators). It no longer
+    # selects an agent OTLP log exporter: the Instrumentation always sets OTEL_LOGS_EXPORTER=none,
+    # because stdout read by the collector's `filelog` receiver is the single log path.
+    enabled: true
+    # Log line format of the DWS components: `json` or `text`; anything else fails the render.
+    #   json - one JSON object per line on stdout with trace_id/span_id when a span is active
+    #          (docs/log-format.md), so a collector can correlate logs with traces.
+    #   text - each component's pre-existing output; the escape hatch if `kubectl logs` readability
+    #          matters more than trace correlation.
+    # Effective only when observability.enabled and observability.logs.enabled are both true;
+    # otherwise no DWS_LOG_FORMAT is rendered and every component logs text. A change reaches
+    # already-deployed compiled workflows only on their next deploy.
+    format: json
+  # Whether the tracing-only Dapr Configuration `dws-tracing` renders for compiled workflow
+  # sidecars. Separate from the master switch so an operator can observe the control plane
+  # without paying per-workflow span volume. Requires observability.enabled=true. This value
+  # only controls the chart-rendered Configuration; dws-controller additionally needs its own
+  # out-of-band store keys (`observability.enabled`, optional `observability.instrumentation`
+  # in the dws-controller-config Component) before it instruments a compiled orchestrator, and
+  # only on that workflow's NEXT deploy. See the chart README, "Compiled workflow orchestrators".
+  # Only the orchestrator is covered; step services and dws-flow are later phases.
+  workflows:
+    enabled: true
+  operator:
+    # Fail render when observability.enabled=true and opentelemetry.io/v1alpha1 is absent from
+    # the target cluster. Set to false only for controlled environments that install the
+    # Operator out of band after this release (see templates/_preflight.tpl).
+    required: true
+  collector:
+    # Bundled OpenTelemetry Collector (Phase 6): installs the upstream opentelemetry-collector
+    # subchart, configured under the top-level `opentelemetry-collector:` key below. DEV/EVAL
+    # ONLY: it is a DaemonSet that prints every span, metric and log record to its own stdout
+    # (the `debug` exporter) and ships them nowhere; it has no persistence, HA or sampling. Point
+    # observability.otlp.endpoint at a managed collector in production and leave this off.
+    #
+    # Requires observability.enabled=true (the render fails otherwise: nothing would send it
+    # data). The Service is named dws-otel-collector in the release namespace, which is exactly
+    # what the default observability.otlp.endpoint resolves to, so no endpoint override is
+    # needed. If you point observability.otlp.endpoint anywhere else, the bundled collector
+    # receives nothing (helm's NOTES says so). Turning this on does not change what any other
+    # resource renders; the OpenTelemetry Operator is still a prerequisite, never a dependency.
+    enabled: false
+  # Extra OTel resource attributes merged into the Instrumentation resource, e.g.
+  # deployment.environment: production. service.namespace is always dws and cannot be
+  # overridden away.
+  resourceAttributes: {}
+
+# Bundled OpenTelemetry Collector (observability roadmap Phase 6): values for the upstream
+# opentelemetry-collector subchart (Chart.yaml dependency, rendered only when
+# observability.collector.enabled=true; see the comment there). DEV/EVAL ONLY: point
+# observability.otlp.endpoint at a managed collector in production.
+#
+# Anything the upstream chart supports can be overridden here. Note that Helm replaces lists
+# rather than merging them, so changing a pipeline's `exporters` means restating that pipeline's
+# whole `receivers`/`processors`/`exporters` lists. To ship somewhere real, add an exporter under
+# `config.exporters` and name it in `config.service.pipelines.<signal>.exporters`, for example:
+#   opentelemetry-collector:
+#     config:
+#       exporters:
+#         otlphttp/backend: {endpoint: https://otlp.example.test}
+#       service:
+#         pipelines:
+#           traces: {receivers: [otlp], processors: [memory_limiter, batch], exporters: [debug, otlphttp/backend]}
+#
+# The `filelog` receiver below is the same block as tests/fixtures/otel-collector-dev.yaml and
+# the chart README (tests/observability-render-test.sh asserts all three agree): change them
+# together. Compared with the fixture it adds one exclusion, for this subchart's own container,
+# which the upstream chart names `opentelemetry-collector`; the fixture adds the same line.
+opentelemetry-collector:
+  # The Service (and every other resource) is named dws-otel-collector regardless of the release
+  # name: that is what the default observability.otlp.endpoint resolves to. Two releases that
+  # enable the bundled collector in one namespace would therefore collide; set this and
+  # observability.otlp.endpoint together to run a second one.
+  fullnameOverride: dws-otel-collector
+  # daemonset, because the filelog receiver reads /var/log/pods, which is node-local.
+  mode: daemonset
+  image:
+    # The contrib distribution carries the filelog receiver; the tag defaults to the subchart's
+    # appVersion, so pinning the subchart in Chart.yaml pins the collector image too.
+    repository: otel/opentelemetry-collector-contrib
+  # A daemonset's Service is off unless enabled; it is what the default OTLP endpoint resolves
+  # to. The chart then routes it node-locally (internalTrafficPolicy: Local).
+  service:
+    enabled: true
+  # No Dapr sidecar: this is infrastructure, and a sidecar would add spans to the very traces
+  # being observed.
+  podAnnotations:
+    dapr.io/enabled: "false"
+  # OTLP only. The subchart's jaeger/zipkin ports are switched off: nothing in DWS speaks those
+  # protocols. hostPort is 0 (falsy, so not rendered) because Helm drops a `null` written in a
+  # chart's own values.yaml, and a hostPort would stop two collectors sharing a node.
+  ports:
+    otlp:
+      hostPort: 0
+    otlp-http:
+      hostPort: 0
+    jaeger-compact:
+      enabled: false
+    jaeger-thrift:
+      enabled: false
+    jaeger-grpc:
+      enabled: false
+    zipkin:
+      enabled: false
+  extraEnvs:
+    # Scopes the filelog receiver to the release namespace (${env:K8S_NAMESPACE} in the config).
+    - name: K8S_NAMESPACE
+      valueFrom:
+        fieldRef:
+          fieldPath: metadata.namespace
+  extraVolumes:
+    - name: pod-logs
+      hostPath:
+        path: /var/log/pods
+        type: Directory
+  extraVolumeMounts:
+    - name: pod-logs
+      mountPath: /var/log/pods
+      readOnly: true
+  # Pod log files on the node are root-owned and not world-readable, so this container runs as
+  # root (not as the image's default non-root user) but with everything else dropped.
+  podSecurityContext:
+    runAsUser: 0
+    runAsGroup: 0
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  config:
+    receivers:
+      # Only OTLP and filelog feed the pipelines below. The subchart's own jaeger, zipkin and
+      # prometheus receivers stay defined (a values.yaml cannot delete them) but are in no
+      # pipeline and have no container port, so they never start.
+      otlp:
+        protocols:
+          # 4318 = OTLP/HTTP, 4317 = OTLP/gRPC. Both are served so that flipping
+          # observability.otlp.protocol between http/protobuf and grpc does not require
+          # redeploying this collector. The chart does NOT rewrite the port for you: with
+          # protocol=grpc also set the endpoint to :4317.
+          http:
+            endpoint: ${env:MY_POD_IP}:4318
+          grpc:
+            endpoint: ${env:MY_POD_IP}:4317
+      filelog:
+        include:
+          - /var/log/pods/${env:K8S_NAMESPACE}_*/*/*.log
+        exclude:
+          - /var/log/pods/*/daprd/*.log
+          - /var/log/pods/*/collector/*.log
+          - /var/log/pods/*/opentelemetry-collector/*.log
+          - /var/log/pods/*/jaeger/*.log
+          - /var/log/pods/*/loki/*.log
+        start_at: end
+        include_file_path: true
+        operators:
+          # CRI/containerd line framing, plus k8s.* resource attributes from the file path.
+          - type: container
+          # Only a line that starts with "{" is a DWS JSON record; anything else keeps its raw body.
+          - type: json_parser
+            id: dws_json
+            if: 'body startsWith "{"'
+            timestamp:
+              parse_from: attributes.timestamp
+              layout_type: gotime
+              layout: '2006-01-02T15:04:05Z07:00'
+            severity:
+              parse_from: attributes.severity
+          - type: trace_parser
+            id: dws_trace
+            if: 'attributes.trace_id != nil'
+            trace_id:
+              parse_from: attributes.trace_id
+            span_id:
+              parse_from: attributes.span_id
+          - type: move
+            id: dws_message
+            if: 'attributes.message != nil'
+            from: attributes.message
+            to: body
+          - type: move
+            id: dws_logger
+            if: 'attributes.logger != nil'
+            from: attributes.logger
+            to: attributes["logger.name"]
+          - type: remove
+            id: dws_drop_timestamp
+            if: 'attributes.timestamp != nil'
+            field: attributes.timestamp
+          - type: remove
+            id: dws_drop_severity
+            if: 'attributes.severity != nil'
+            field: attributes.severity
+          - type: remove
+            id: dws_drop_trace_id
+            if: 'attributes.trace_id != nil'
+            field: attributes.trace_id
+          - type: remove
+            id: dws_drop_span_id
+            if: 'attributes.span_id != nil'
+            field: attributes.span_id
+    exporters:
+      # verbosity: detailed prints the spans/metrics/logs themselves (`kubectl logs` on the
+      # dws-otel-collector pods). Without it you get counts and no evidence. The bundled
+      # collector has no backend: replace or add exporters to send data anywhere.
+      debug:
+        verbosity: detailed
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [debug]
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [debug]
+        logs:
+          receivers: [otlp, filelog]
+          processors: [memory_limiter, batch]
+          exporters: [debug]
+
+# References to existing image pull Secrets in the effective workload namespace (the Helm release
+# namespace, or namespaceOverride when set). The chart does not create or copy these Secrets.
+# More info: https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/
+imagePullSecrets: []
+# Opt-in: run the admin and console Deployments as the stable zero-RBAC <fullname>-task
+# ServiceAccount (the one un-overridden Knative steps use), so one account carries the pull-secret
+# references for every non-RBAC workload. The account keeps its name in both modes, so toggling
+# this never disrupts running Knative Revisions. RBAC-bearing workloads (controller, scheduleTime,
+# generated orchestrators, the Dapr readiness hook) always keep their own least-privilege
+# ServiceAccounts, and the top-level imagePullSecrets list is rendered on each of them too.
+imagePullServiceAccount:
+  enabled: false
+# Overrides for the chart name / fully-qualified name used to derive component resource names.
+nameOverride: ""
+fullnameOverride: ""

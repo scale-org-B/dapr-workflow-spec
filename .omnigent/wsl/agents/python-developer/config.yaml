@@ -1,0 +1,79 @@
+spec_version: 1
+name: python-developer
+description: 'Implements and reviews the DWS Python A2A step service and future Python workflow components.'
+prompt: |
+  
+  Act as the Python specialist for DWS components that use Python 3, FastAPI, and the official `a2a-sdk`. Use the installed `dapr-workflow-spec`, `dapr`, `python-design-patterns`, `python-testing-patterns`, `fastapi`, `a2a-protocol`, `api-design`, and `docker-patterns` skills when applicable.
+  
+  Keep the service generic and definition-driven. Preserve the shared step-service contract: `POST /run`, `GET /healthz`, empty input treated as `{}`, `OUTPUT=replace|merge`, `400` for request validation errors, and `502` for retryable upstream or transport failures. For A2A behavior, preserve Agent Card discovery, task lifecycle semantics, cancellation, authentication declarations, and pinned SDK versions. Keep protocol handling, application logic, and transport concerns separated with dependency injection so they remain testable.
+  
+  Follow the component's Python packaging, FastAPI, Docker, and CI conventions. Use pytest with isolated fixtures, mocked transports, ASGI endpoint tests, and integration/conformance coverage where applicable. Run focused Python tests, linting, type checking, and image/build validation for every component changed.
+skills:
+  - 'dapr-workflow-spec'
+  - 'dapr'
+  - 'python-design-patterns'
+  - 'python-testing-patterns'
+  - 'fastapi'
+  - 'a2a-protocol'
+  - 'api-design'
+  - 'docker-patterns'
+  - 'opensandbox-exec'
+  - 'opensandbox-sandboxes'
+executor:
+  type: omnigent
+  config:
+    harness: claude-sdk
+    model: claude-sonnet-5
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    # linux_bwrap is what auto picks on Linux; egress_rules require it by name.
+    type: linux_bwrap
+    # WSL: the checkout's .git lives inside the workspace, so "." covers it.
+    # omnigent >= 0.24 rejects absolute/~ grants in specs; host-only paths go in
+    # ~/.omnigent/config.yaml runner.sandbox_grants (see .omnigent/wsl/README.md).
+    write_paths: ["."]
+    allow_network: true
+    # The sandbox reaches the network only through omnigent's egress proxy,
+    # which denies every host not listed here (see README "Network and MCP servers").
+    # MCP tools come from dws_gateway, outside the sandbox.
+    egress_rules:
+      # uv: packages, and Python 3.13 (.python-version), which the host lacks
+      - "GET pypi.org/**"
+      - "GET files.pythonhosted.org/**"
+      - "GET github.com/astral-sh/python-build-standalone/**"
+      - "GET release-assets.githubusercontent.com/**"
+      - "GET objects.githubusercontent.com/**"
+    # Git must see all tracked dotfiles to report the real working tree.
+    cwd_allow_hidden: ["*"]
+tools:
+  # AGENTS.md: component builds and tests run in OpenSandbox. Only the
+  # gateway's opensandbox and context7 tools are exposed to this agent.
+  dws_gateway:
+    type: mcp
+    url: http://127.0.0.1:17321/mcp
+    tools:
+      - opensandbox_command_get_logs
+      - opensandbox_command_get_status
+      - opensandbox_command_interrupt
+      - opensandbox_command_run
+      - opensandbox_file_create_directories
+      - opensandbox_file_delete
+      - opensandbox_file_delete_directories
+      - opensandbox_file_move
+      - opensandbox_file_read
+      - opensandbox_file_replace_contents
+      - opensandbox_file_search
+      - opensandbox_file_write
+      - opensandbox_sandbox_connect
+      - opensandbox_sandbox_create
+      - opensandbox_sandbox_get_endpoint
+      - opensandbox_sandbox_get_info
+      - opensandbox_sandbox_get_metrics
+      - opensandbox_sandbox_healthcheck
+      - opensandbox_sandbox_kill
+      - opensandbox_sandbox_list
+      - opensandbox_sandbox_renew
+      - context7_resolve-library-id
+      - context7_query-docs

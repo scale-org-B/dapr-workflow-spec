@@ -1,0 +1,16 @@
+{
+  "workflow" : "approval-reminder",
+  "version" : "approval-reminder@<versionId>",
+  "nodeId" : "await-approval",
+  "kind" : "flow",
+  "scope" : "listen",
+  "tasks" : [ ],
+  "children" : { },
+  "to" : {
+    "one" : {
+      "with" : {
+        "type" : "com.example.request.approved"
+      }
+    }
+  }
+}

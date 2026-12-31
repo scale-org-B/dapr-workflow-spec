@@ -1,0 +1,51 @@
+#Maven
+target/
+
+# cdk8s imports are generated at build time into target/ (see pom.xml).
+# These are the paths a raw `npx cdk8s-cli import` would write to if run from
+# the project root; keep them out of git so a stray manual run isn't committed.
+/src/main/java/imports/
+/src/main/resources/imports/
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+release.properties
+.flattened-pom.xml
+
+# Eclipse
+.project
+.classpath
+.settings/
+bin/
+
+# IntelliJ
+.idea
+*.ipr
+*.iml
+*.iws
+
+# NetBeans
+nb-configuration.xml
+
+# Visual Studio Code
+.vscode
+.factorypath
+
+# OSX
+.DS_Store
+
+# Vim
+*.swp
+*.swo
+
+# patch
+*.orig
+*.rej
+
+# Local environment
+.env
+
+# Plugin directory
+/.quarkus/cli/plugins/
+# TLS Certificates
+.certs/

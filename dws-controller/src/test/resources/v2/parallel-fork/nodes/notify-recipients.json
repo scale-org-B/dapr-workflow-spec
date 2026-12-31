@@ -1,0 +1,13 @@
+{
+  "workflow" : "notify-order",
+  "version" : "notify-order@<versionId>",
+  "nodeId" : "notify-recipients",
+  "kind" : "flow",
+  "scope" : "for",
+  "tasks" : [ ],
+  "children" : {
+    "do" : "notify-recipients-do"
+  },
+  "each" : "recipient",
+  "in" : ".recipients"
+}
